@@ -1,0 +1,262 @@
+name: Check the existing Little Canary import
+on:
+  push:
+    branches: ["codex/little-canary-kilo-check-20261220"]
+    paths: [".github/workflows/kilo-1068-check.yml"]
+
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'roli-lpci/kilo-marketplace' && github.event_name == 'push' && github.ref == 'refs/heads/codex/little-canary-kilo-check-20261220'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      REVIEW: 45154e4510459f43a5002c6e85e5fa2447fbe413
+      BASE: 6c1b4543cac1d45a80bf5904e4b69ac315117323
+      SOURCE: 27b18d8453f4f169c31c4cee7a4342b2ec506d3a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Check the original PR and release paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = roli-lpci/kilo-marketplace
+          test "$(git diff --name-only "$REVIEW" HEAD)" = .github/workflows/kilo-1068-check.yml
+          test -z "$(git status --porcelain)"
+          check_refs() {
+            local kilo=https://github.com/Kilo-Org/kilo-marketplace.git
+            local canary=https://github.com/hermes-labs-ai/little-canary.git
+            test "$(git ls-remote --exit-code "$kilo" refs/heads/main | cut -f1)" = "$BASE"
+            test "$(git ls-remote --exit-code "$kilo" refs/pull/1068/head | cut -f1)" = "$REVIEW"
+            test "$(git ls-remote --exit-code "$canary" refs/heads/main | cut -f1)" = "$SOURCE"
+            test "$(git ls-remote --exit-code "$canary" refs/tags/v0.6.0 'refs/tags/v0.6.0^{}' | tail -1 | cut -f1)" = "$SOURCE"
+          }
+          check_refs
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '20'
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - name: Install frozen catalog and validator dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global --no-audit --no-fund pnpm@9.15.9
+          test "$(pnpm --version)" = 9.15.9
+          pnpm --dir bin install --frozen-lockfile
+          python -m pip install --quiet uv==0.14.0
+          ref=83021e2be457a9b6679148719c1f6074f0ad975e
+          root="$RUNNER_TEMP/agentskills"
+          git init -q "$root"
+          git -C "$root" fetch -q --depth=1 https://github.com/agentskills/agentskills.git "$ref"
+          git -C "$root" checkout -q --detach "$ref"
+          test "$(git -C "$root" rev-parse HEAD)" = "$ref"
+          uv sync --quiet --frozen --no-dev --python 3.11 --project "$root/skills-ref"
+      - name: Reproduce the duplicate and verify two clean refreshes and package contents
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import hashlib, io, json, os, re, subprocess as sp, tarfile, urllib.request
+          from pathlib import Path
+
+          name = "little-canary"
+          folder = Path("skills") / name
+          md, patch, license = [folder / n for n in ("SKILL.md", "local.patch", "LICENSE")]
+          old = "0135692ccc3d3939d3e9827ec713fe634ccaba00"
+          new = os.environ["SOURCE"]
+
+          def blob(data):
+              return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+          def canonical(ref, expected):
+              url = f"https://raw.githubusercontent.com/hermes-labs-ai/little-canary/{ref}/{md}"
+              with urllib.request.urlopen(url, timeout=25) as response:
+                  data = response.read()
+              assert blob(data) == expected
+              return data.decode().split("\n---\n", 1)[1]
+
+          def native(script, *args, isolate=False):
+              env = os.environ.copy()
+              if isolate:
+                  env["GIT_CEILING_DIRECTORIES"] = str(Path("skills").resolve())
+              sp.run(["pnpm", "--dir", "bin", "exec", "tsx", script + ".ts", *args],
+                     check=True, env=env, timeout=180)
+
+          def archive():
+              assert blob(license.read_bytes()) == "a335b2cca696686f6990c33f940ccf02ba2bea12"
+              data = sp.check_output(["tar", *[f"--exclude={name}/{n}" for n in
+                  ("evals", "local.patch", "local.remove")], "-czf", "-", "-C", "skills", name])
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as pkg:
+                  assert sorted(m.name.rstrip("/") for m in pkg) == [name, f"{name}/LICENSE", f"{name}/SKILL.md"]
+                  for p in (md, license):
+                      member = pkg.getmember(f"{name}/{p.name}")
+                      assert member.isfile() and pkg.extractfile(member).read() == p.read_bytes()
+
+          assert blob(md.read_bytes()) == "ea4989d765a01ae21bfe53605e55157653a193c1"
+          assert blob(patch.read_bytes()) == "8bd129cb0ea928c21bc71ca9a10d9a40c513ea4b"
+          archive()
+          before = canonical(old, "7389f336a4b4c6bea55bf13fbd4a6fcd690aa125")
+          after = canonical(new, "c1d51bc7a9244238c57a1aeea5542d1738856be8")
+          front, original = md.read_text().split("\n---\n", 1)
+          assert "    ref: main\n" in front and front.count(old) == 1
+          assert "license_path: skills/little-canary/LICENSE" in front
+          header = front.replace(old, new) + "\n---\n"
+          lines = patch.read_text().splitlines()
+          assert lines[3:5] == ["@@ -50 +50,25 @@", "-## Quickstart"]
+          assert len(lines[5:]) == 25 and all(s.startswith("+") for s in lines[5:])
+          insert = "\n".join(s[1:] for s in lines[5:])
+
+          def replay(body):
+              assert body.count("## Quickstart\n") == 1
+              return body.replace("## Quickstart\n", insert + "\n")
+
+          assert replay(before) == original
+          original_patch = patch.read_bytes()
+          native("generate-patches", name)
+          assert patch.read_bytes() == original_patch
+          native("update-skills", name)
+          stock = md.read_text()
+          assert stock in (header + replay(after), header + after)
+          print("Default refresh examples:", stock.count("127.0.0.1:18421/check"))
+          native("update-skills", name, isolate=True)
+          assert md.read_text() == header + replay(after)
+          assert md.read_text().count("little-canary serve ") == 2
+          assert md.read_text().count("127.0.0.1:18421/check") == 2
+          print("Refreshed old overlay with isolated Git discovery produced two HTTP examples.")
+
+          # The new upstream includes the walkthrough and the remote-processing rule.
+          # Remove the redundant overlay with the native generator.
+          candidate = header + after
+          assert candidate.count("little-canary serve ") == candidate.count("127.0.0.1:18421/check") == 1
+          assert set(re.findall(r"little-canary==([\d.]+)", candidate)) == {"0.5.1"}
+          assert "little-canary 0.5.1" in candidate and "0.6.0" not in candidate
+          for phrase in ("remote processing is authorized", "Hold flagged input for review",
+                         "required coverage is degraded or unexercised", "without HTTP authentication",
+                         "canary_status", "analysis_status", "## Quickstart\n"):
+              assert phrase in candidate, phrase
+          md.write_text(candidate)
+          native("generate-patches", name)
+          assert not patch.exists()
+          expected = {p: p.read_bytes() for p in (md, license)}
+          for i in range(2):
+              native("update-skills", name)
+              assert all(p.read_bytes() == data for p, data in expected.items())
+              native("generate-patches", name)
+              assert all(p.read_bytes() == data for p, data in expected.items())
+              assert not patch.exists()
+              archive()
+              print(f"Default replay {i+1} byte-identical. Archive verified.")
+          for kind in ("skill", "agents", "mcps", "plugins"):
+              native(f"generate-{kind}-marketplace")
+          assert all(p.read_bytes() == data for p, data in expected.items())
+          summary = {"default_old_request_count": stock.count("127.0.0.1:18421/check"),
+                     "isolated_old_request_count": 2, "new_request_count": 1, "stable_updates": 2,
+                     "source": new, "cli": "0.5.1", "deleted": str(patch),
+                     "hashes": {str(p): hashlib.sha256(v).hexdigest() for p,v in expected.items()}}
+          print(json.dumps(summary))
+          result = Path(os.environ["RUNNER_TEMP"]) / "validated"
+          result.mkdir()
+          (result / "verification.json").write_text(json.dumps(summary))
+          (result / "SKILL.md").write_bytes(md.read_bytes())
+          PY
+      - name: Test the pinned CLI and a simulated missing model
+        shell: bash
+        run: |
+          set -euo pipefail
+          uvx --from little-canary==0.5.1 little-canary --version
+          export UV_OFFLINE=1
+          python -I - <<'PY'
+          import http.server, json, subprocess, threading, time, urllib.request, shlex, re
+          from pathlib import Path
+
+          text = Path("skills/little-canary/SKILL.md").read_text()
+          commands = [s for s in re.findall(r"\x60{3}bash\n(.*?)\n\x60{3}", text, re.S)]
+          replay, = [shlex.split(s) for s in commands if s.endswith(" demo --replay")]
+          serve, = [shlex.split(s) for s in commands if " little-canary serve " in s]
+          base = ["uvx", "--from", "little-canary==0.5.1", "little-canary"]
+          assert replay == base + ["demo", "--replay"]
+          assert serve == base + ["serve", "--canary-model", "qwen2.5:1.5b", "--ollama-url", "http://127.0.0.1:11434"]
+          for i in range(2):
+              result = json.loads(subprocess.check_output(replay + ["--json"], timeout=45))
+              assert result["command_status"] == "REPLAY VERIFIED" and result["model_call"] is False
+          print("Repeated packaged analyzer replay without a model call")
+
+          class Missing(http.server.BaseHTTPRequestHandler):
+              def failure(self):
+                  self.send_response(404)
+                  self.send_header("Content-Type", "application/json")
+                  self.end_headers()
+                  self.wfile.write(b'{"error":"model unavailable"}')
+              do_POST = do_GET = failure
+              def log_message(self,*args): pass
+
+          with http.server.ThreadingHTTPServer(("127.0.0.1", 11434), Missing) as stub:
+              threading.Thread(target=stub.serve_forever, daemon=True).start()
+              server = subprocess.Popen(serve, stdout=subprocess.DEVNULL)
+              try:
+                  for value in ("When does the library open?", "The export button is missing."):
+                      request = urllib.request.Request("http://127.0.0.1:18421/check",
+                               data=json.dumps({"text":value}).encode(),headers={"Content-Type":"application/json"})
+                      for n in range(40):
+                          assert server.poll() is None
+                          try:
+                              with urllib.request.urlopen(request,timeout=10) as r:
+                                  body = json.load(r)
+                              break
+                          except urllib.error.URLError:
+                              if n == 39: raise
+                              time.sleep(0.25)
+                      assert body["safe"] is True and body["degraded"] is True
+                      assert all(key in body for key in ("canary_status","analysis_status"))
+                  print("Both loopback requests held for degraded coverage with a simulated missing model")
+              finally:
+                  server.terminate()
+                  server.wait(timeout=8)
+                  stub.shutdown()
+          PY
+      - name: Validate all skills, generated catalogs and change scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd bin
+          pnpm test > "$RUNNER_TEMP/marketplace-tests.txt"
+          grep -E '^# (tests|pass|fail|skipped)' "$RUNNER_TEMP/marketplace-tests.txt"
+          grep -qx '# pass 119' "$RUNNER_TEMP/marketplace-tests.txt"
+          pnpm run typecheck:plugins
+          pnpm run typecheck:mcps
+          cd ..
+          count=0
+          for skill in skills/*/; do
+            "$RUNNER_TEMP/agentskills/skills-ref/.venv/bin/skills-ref" validate "$skill" >/dev/null
+            count=$((count + 1))
+          done
+          test "$count" = 192
+          git diff --check
+          test -z "$(git ls-files --others --exclude-standard)"
+          test "$(git diff --name-only HEAD)" = "$(printf '%s\n' skills/little-canary/SKILL.md skills/little-canary/local.patch)"
+          git diff --quiet HEAD -- skills/marketplace.yaml bin
+          git diff --stat
+          printf 'Verified %s skills\n' "$count"
+          check_refs() {
+            local kilo=https://github.com/Kilo-Org/kilo-marketplace.git
+            local canary=https://github.com/hermes-labs-ai/little-canary.git
+            test "$(git ls-remote --exit-code "$kilo" refs/heads/main | cut -f1)" = "$BASE"
+            test "$(git ls-remote --exit-code "$kilo" refs/pull/1068/head | cut -f1)" = "$REVIEW"
+            test "$(git ls-remote --exit-code "$canary" refs/heads/main | cut -f1)" = "$SOURCE"
+            test "$(git ls-remote --exit-code "$canary" refs/tags/v0.6.0 'refs/tags/v0.6.0^{}' | tail -1 | cut -f1)" = "$SOURCE"
+          }
+          check_refs
+      - name: Save the tested public skill and checksums for manual review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: little-canary-import
+          path: ${{ runner.temp }}/validated/
+          retention-days: 7
+          if-no-files-found: error
