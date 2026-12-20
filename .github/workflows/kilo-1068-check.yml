@@ -13,6 +13,7 @@ jobs:
     timeout-minutes: 15
     env:
       GIT_TERMINAL_PROMPT: '0'
+      CURRENT: 2b55a95aec57882314f3cd9b2dbd1119df2db2fc
       REVIEW: 45154e4510459f43a5002c6e85e5fa2447fbe413
       BASE: 6c1b4543cac1d45a80bf5904e4b69ac315117323
       SOURCE: 27b18d8453f4f169c31c4cee7a4342b2ec506d3a
@@ -32,7 +33,7 @@ jobs:
             local kilo=https://github.com/Kilo-Org/kilo-marketplace.git
             local canary=https://github.com/hermes-labs-ai/little-canary.git
             test "$(git ls-remote --exit-code "$kilo" refs/heads/main | cut -f1)" = "$BASE"
-            test "$(git ls-remote --exit-code "$kilo" refs/pull/1068/head | cut -f1)" = "$REVIEW"
+            test "$(git ls-remote --exit-code "$kilo" refs/pull/1068/head | cut -f1)" = "$CURRENT"
             test "$(git ls-remote --exit-code "$canary" refs/heads/main | cut -f1)" = "$SOURCE"
             test "$(git ls-remote --exit-code "$canary" refs/tags/v0.6.0 'refs/tags/v0.6.0^{}' | tail -1 | cut -f1)" = "$SOURCE"
           }
@@ -59,7 +60,7 @@ jobs:
           git -C "$root" checkout -q --detach "$ref"
           test "$(git -C "$root" rev-parse HEAD)" = "$ref"
           uv sync --quiet --frozen --no-dev --python 3.11 --project "$root/skills-ref"
-      - name: Reproduce the duplicate and verify two clean refreshes and package contents
+      - name: Reproduce the duplicate, preserve the hold and check two clean refreshes
         shell: bash
         run: |
           python -I - <<'PY'
@@ -131,9 +132,17 @@ jobs:
           assert md.read_text().count("127.0.0.1:18421/check") == 2
           print("Refreshed old overlay with isolated Git discovery produced two HTTP examples.")
 
-          # The new upstream includes the walkthrough and the remote-processing rule.
-          # Remove the redundant overlay with the native generator.
-          candidate = header + after
+          # Generate the small routing reminder requested in the review of the refreshed skill.
+          current = header + after
+          assert hashlib.sha256(current.encode()).hexdigest() == "05df53994715a0bf7ff39bbb7a4955b590572cf0696723ce8aefe1d32302710d"
+          url = f"https://raw.githubusercontent.com/roli-lpci/kilo-marketplace/{os.environ['CURRENT']}/{md}"
+          with urllib.request.urlopen(url, timeout=25) as response:
+              assert current.encode() == response.read()
+          sentence = "Keep the text out of Kilo's context if the request fails, `safe` is false\nor missing, or coverage is missing or degraded (including `safe: true`\nwith `degraded: true`).\n"
+          anchor = "In advisory mode, `safe: true` allows forwarding at the service level even\n"
+          assert current.count(anchor) == 1 and sentence not in current
+          candidate = current.replace(anchor, sentence + anchor)
+          assert candidate.replace(sentence, "") == current
           assert candidate.count("little-canary serve ") == candidate.count("127.0.0.1:18421/check") == 1
           assert set(re.findall(r"little-canary==([\d.]+)", candidate)) == {"0.5.1"}
           assert "little-canary 0.5.1" in candidate and "0.6.0" not in candidate
@@ -143,14 +152,18 @@ jobs:
               assert phrase in candidate, phrase
           md.write_text(candidate)
           native("generate-patches", name)
-          assert not patch.exists()
-          expected = {p: p.read_bytes() for p in (md, license)}
+          assert patch.is_file()
+          hunks = patch.read_text().splitlines()
+          assert len(hunks) == 7 and hunks[3].startswith("@@ ")
+          assert hunks[4:] == ["+" + s for s in sentence.splitlines()]
+          assert "little-canary serve" not in patch.read_text()
+          expected = {p: p.read_bytes() for p in (md, license, patch)}
           for i in range(2):
               native("update-skills", name)
               assert all(p.read_bytes() == data for p, data in expected.items())
               native("generate-patches", name)
               assert all(p.read_bytes() == data for p, data in expected.items())
-              assert not patch.exists()
+              assert md.read_text().count(sentence) == 1
               archive()
               print(f"Default replay {i+1} byte-identical. Archive verified.")
           for kind in ("skill", "agents", "mcps", "plugins"):
@@ -158,13 +171,14 @@ jobs:
           assert all(p.read_bytes() == data for p, data in expected.items())
           summary = {"default_old_request_count": stock.count("127.0.0.1:18421/check"),
                      "isolated_old_request_count": 2, "new_request_count": 1, "stable_updates": 2,
-                     "source": new, "cli": "0.5.1", "deleted": str(patch),
+                     "source": new, "cli": "0.5.1", "hold": True, "head": os.environ["CURRENT"],
                      "hashes": {str(p): hashlib.sha256(v).hexdigest() for p,v in expected.items()}}
           print(json.dumps(summary))
           result = Path(os.environ["RUNNER_TEMP"]) / "validated"
           result.mkdir()
           (result / "verification.json").write_text(json.dumps(summary))
           (result / "SKILL.md").write_bytes(md.read_bytes())
+          (result / "local.patch").write_bytes(patch.read_bytes())
           PY
       - name: Test the pinned CLI and a simulated missing model
         shell: bash
@@ -183,6 +197,8 @@ jobs:
           base = ["uvx", "--from", "little-canary==0.5.1", "little-canary"]
           assert replay == base + ["demo", "--replay"]
           assert serve == base + ["serve", "--canary-model", "qwen2.5:1.5b", "--ollama-url", "http://127.0.0.1:11434"]
+          sentence = "Keep the text out of Kilo's context if the request fails, `safe` is false\nor missing, or coverage is missing or degraded (including `safe: true`\nwith `degraded: true`).\n"
+          assert text.count(sentence) == 1
           for i in range(2):
               result = json.loads(subprocess.check_output(replay + ["--json"], timeout=45))
               assert result["command_status"] == "REPLAY VERIFIED" and result["model_call"] is False
@@ -215,6 +231,9 @@ jobs:
                               time.sleep(0.25)
                       assert body["safe"] is True and body["degraded"] is True
                       assert all(key in body for key in ("canary_status","analysis_status"))
+                  invalid = subprocess.run(["curl","--fail-with-body","-sS","http://127.0.0.1:18421/check",
+                              "-H","Content-Type: application/json","-d","{}"],capture_output=True,timeout=15)
+                  assert invalid.returncode == 22, "An invalid request must not be treated as a completed check"
                   print("Both loopback requests held for degraded coverage with a simulated missing model")
               finally:
                   server.terminate()
@@ -248,7 +267,7 @@ jobs:
             local kilo=https://github.com/Kilo-Org/kilo-marketplace.git
             local canary=https://github.com/hermes-labs-ai/little-canary.git
             test "$(git ls-remote --exit-code "$kilo" refs/heads/main | cut -f1)" = "$BASE"
-            test "$(git ls-remote --exit-code "$kilo" refs/pull/1068/head | cut -f1)" = "$REVIEW"
+            test "$(git ls-remote --exit-code "$kilo" refs/pull/1068/head | cut -f1)" = "$CURRENT"
             test "$(git ls-remote --exit-code "$canary" refs/heads/main | cut -f1)" = "$SOURCE"
             test "$(git ls-remote --exit-code "$canary" refs/tags/v0.6.0 'refs/tags/v0.6.0^{}' | tail -1 | cut -f1)" = "$SOURCE"
           }
@@ -256,7 +275,7 @@ jobs:
       - name: Save the tested public skill and checksums for manual review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: little-canary-import
+          name: little-canary-hold
           path: ${{ runner.temp }}/validated/
           retention-days: 7
           if-no-files-found: error
